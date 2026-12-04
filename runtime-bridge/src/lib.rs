@@ -1147,7 +1147,7 @@ mod tests {
         let request = read_http_request(&mut reader).unwrap();
         assert_eq!(request.method, "POST");
         assert_eq!(request.path, "/v1/plan");
-        assert_eq!(request.body, b"{}");
+        assert_eq!(request.body.as_slice(), b"{}");
         assert_eq!(reader.position(), (MAX_HTTP_HEADER_BYTES + 2) as u64);
     }
 
