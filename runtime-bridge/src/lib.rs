@@ -828,7 +828,7 @@ fn handle_connection(
     stream.set_read_timeout(timeout)?;
     stream.set_write_timeout(timeout)?;
 
-    let request = match read_http_request(&mut stream) {
+    let request = match read_http_request(&mut BufReader::new(&mut stream)) {
         Ok(request) => request,
         Err(error) => {
             let response = HttpResponse::json(400, &error.api_error(), None)?;
@@ -964,10 +964,11 @@ fn route_http_request(
     }
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, BridgeError> {
-    let mut reader = BufReader::new(stream);
+fn read_http_request(reader: &mut impl BufRead) -> Result<HttpRequest, BridgeError> {
     let mut request_line = String::new();
-    reader.read_line(&mut request_line)?;
+    (&mut *reader)
+        .take((MAX_HTTP_HEADER_BYTES + 1) as u64)
+        .read_line(&mut request_line)?;
     if request_line.len() > MAX_HTTP_HEADER_BYTES {
         return Err(BridgeError::Http("request line too large".to_owned()));
     }
@@ -994,7 +995,10 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, BridgeError>
     let mut header_bytes = request_line.len();
     loop {
         let mut line = String::new();
-        let read = reader.read_line(&mut line)?;
+        // Bound allocation before reading a line, including one byte to detect overflow.
+        let read = (&mut *reader)
+            .take((MAX_HTTP_HEADER_BYTES - header_bytes + 1) as u64)
+            .read_line(&mut line)?;
         if read == 0 {
             return Err(BridgeError::Http(
                 "unexpected EOF while reading headers".to_owned(),
@@ -1114,6 +1118,37 @@ mod tests {
             )
             .unwrap();
         RuntimeBridgeService::new(implementations, RouteRegistry::new())
+    }
+
+    #[test]
+    fn request_line_read_is_bounded_before_rejection() {
+        let mut reader = std::io::Cursor::new(vec![b'a'; MAX_HTTP_HEADER_BYTES * 2]);
+        let result = read_http_request(&mut reader);
+        assert!(matches!(result, Err(BridgeError::Http(_))));
+        assert_eq!(reader.position(), (MAX_HTTP_HEADER_BYTES + 1) as u64);
+    }
+
+    #[test]
+    fn aggregate_header_read_is_bounded_before_rejection() {
+        let mut bytes = b"GET /v1/health HTTP/1.1\r\nX-Test: ok\r\nX-Large: ".to_vec();
+        bytes.resize(MAX_HTTP_HEADER_BYTES * 2, b'a');
+        let mut reader = std::io::Cursor::new(bytes);
+        let result = read_http_request(&mut reader);
+        assert!(matches!(result, Err(BridgeError::Http(_))));
+        assert_eq!(reader.position(), (MAX_HTTP_HEADER_BYTES + 1) as u64);
+    }
+
+    #[test]
+    fn exact_header_budget_preserves_body() {
+        let mut bytes = b"POST /v1/plan HTTP/1.1\r\nContent-Length: 2\r\nX-Test: ".to_vec();
+        bytes.resize(MAX_HTTP_HEADER_BYTES - 4, b'a');
+        bytes.extend_from_slice(b"\r\n\r\n{}");
+        let mut reader = std::io::Cursor::new(bytes);
+        let request = read_http_request(&mut reader).unwrap();
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/v1/plan");
+        assert_eq!(request.body.as_slice(), b"{}");
+        assert_eq!(reader.position(), (MAX_HTTP_HEADER_BYTES + 2) as u64);
     }
 
     #[test]
